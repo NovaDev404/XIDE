@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import type { FileNode, OpenTab, MenuDropdown, ContextMenuTarget } from '../types'
@@ -21,10 +21,13 @@ export function useIDE() {
   const [pendingProjectCreate, setPendingProjectCreate] = useState(false)
   const [showProjectSwitchDialog, setShowProjectSwitchDialog] = useState(false)
   const [isCreatingProject, setIsCreatingProject] = useState(false)
-  const [terminalOutput, setTerminalOutput] = useState<string[]>([])
   const [isTerminalRunning, setIsTerminalRunning] = useState(false)
   const [buildStatus, setBuildStatus] = useState<'idle' | 'building' | 'completed' | 'failed'>('idle')
-  const [terminalInput, setTerminalInput] = useState('')
+  const buildStatusRef = useRef(buildStatus)
+
+  useEffect(() => {
+    buildStatusRef.current = buildStatus
+  }, [buildStatus])
 
   const loadFileTree = useCallback(async (path: string) => {
     try {
@@ -487,20 +490,10 @@ export function useIDE() {
     }
   }, [])
 
-  const handleSendCommand = useCallback(async () => {
-    if (!terminalInput.trim()) return
-    try {
-      await invoke('send_terminal_command', { command: terminalInput })
-      setTerminalOutput((prev) => [...prev, `$ ${terminalInput}`])
-      setTerminalInput('')
-    } catch (e) {
-      console.error('Failed to send command:', e)
-    }
-  }, [terminalInput])
+
 
   const handleBuild = useCallback(async () => {
     const buildCmd = 'xtool dev build --ipa'
-    setTerminalOutput((prev) => [...prev, `$ ${buildCmd}`])
     setBuildStatus('building')
     try {
       await invoke('send_terminal_command', { command: buildCmd })
@@ -524,26 +517,15 @@ export function useIDE() {
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [activeTab, openTabs, saveFile])
 
-  // Listen for terminal output
+  // Listen for terminal exit
   useEffect(() => {
-    let unlisten: (() => void) | null = null
+    let unlistenExited: (() => void) | null = null
 
     const setupListeners = async () => {
       try {
-        unlisten = await listen('terminal-output', (event) => {
-          const { line } = event.payload as { line: string; type: string }
-          setTerminalOutput((prev) => [...prev, line])
-
-          // Check for build completion
-          if (line.includes('Wrote to') && line.includes('.ipa')) {
-            setBuildStatus('completed')
-            setIsTerminalRunning(false)
-          }
-        })
-
-        await listen('terminal-exited', () => {
+        unlistenExited = await listen('terminal-exited', () => {
           setIsTerminalRunning(false)
-          if (buildStatus === 'building') {
+          if (buildStatusRef.current === 'building') {
             setBuildStatus('failed')
           }
         })
@@ -555,9 +537,9 @@ export function useIDE() {
     setupListeners()
 
     return () => {
-      unlisten?.()
+      unlistenExited?.()
     }
-  }, [buildStatus])
+  }, [])
 
   useEffect(() => {
     const handleClick = (e: MouseEvent) => {
@@ -578,14 +560,14 @@ export function useIDE() {
     activeTabData, isDarkMode, setIsDarkMode, projectPath, fileTree, openTabs, activeTab, setActiveTab, cursor, setCursor,
     menuDropdown, setMenuDropdown, showNewProjectDialog, setShowNewProjectDialog, newProjectName,
     setNewProjectName, newProjectError, setNewProjectError, showCloseDialog, closeDialogTarget,
-    contextMenu, setContextMenu, showProjectSwitchDialog, isCreatingProject, terminalOutput,
-    isTerminalRunning, buildStatus, terminalInput, setTerminalInput, setOpenTabs, showRenameDialog, newFileName, setNewFileName,
+    contextMenu, setContextMenu, showProjectSwitchDialog, isCreatingProject,
+    isTerminalRunning, buildStatus, setOpenTabs, showRenameDialog, newFileName, setNewFileName,
     loadFileTree, applyProject, loadFolderChildren, toggleFolder, openFile, removeTab, closeTab,
     saveFile, saveFileAs, saveAll, requestProjectSwitch, handleNewProject, handleOpenProject,
     handleConfirmProjectSwitch, handleSaveAllAndSwitch, handleCancelProjectSwitch, handleNewFile,
     handleOpenFile, handleCloseEditor, handleConfirmClose, handleSaveAndClose, handleCancelClose,
     handleContextMenu, handleEditorContextMenu, handleGlobalContextMenu, handleDeleteFile,
     handleRenameFile, handleConfirmRename, handleCancelRename, handleStartTerminal, handleStopTerminal,
-    handleSendCommand, handleBuild
+    handleBuild
   }
 }

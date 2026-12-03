@@ -117,7 +117,7 @@ async fn pick_save_file(
 async fn check_xtool_installed() -> Result<bool, String> {
     let output = if cfg!(target_os = "windows") {
         tokio::process::Command::new("wsl")
-            .args(["bash", "-lic", "xtool --version"])
+            .args(["bash", "-", "xtool --version"])
             .output()
             .await
             .map_err(|e| e.to_string())?
@@ -214,18 +214,25 @@ async fn start_terminal(project_path: String, app: tauri::AppHandle) -> Result<(
     let process_map = CURRENT_PROCESS.get_or_init(|| Arc::new(Mutex::new(None)));
     let stdin_map = CURRENT_STDIN.get_or_init(|| Arc::new(tokio::sync::Mutex::new(None)));
 
-    let (cmd, args) = if cfg!(target_os = "windows") {
-        ("wsl", vec!["bash", "-li"])
+    let shell = if cfg!(target_os = "windows") {
+        "wsl".to_string()
     } else {
-        ("bash", vec!["-li"])
+        "bash".to_string()
     };
 
-    let mut child = tokio::process::Command::new(cmd)
+    let args = if cfg!(target_os = "windows") {
+        vec!["bash", "-i"]
+    } else {
+        vec!["-i"]
+    };
+
+    let mut child = tokio::process::Command::new(&shell)
         .args(&args)
         .current_dir(&project_path)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
+        .env("TERM", "xterm-256color")
         .spawn()
         .map_err(|e| e.to_string())?;
 
@@ -233,48 +240,54 @@ async fn start_terminal(project_path: String, app: tauri::AppHandle) -> Result<(
     let stdout = child.stdout.take().ok_or("Failed to capture stdout")?;
     let stderr = child.stderr.take().ok_or("Failed to capture stderr")?;
 
-    // Store the process and stdin
     *process_map.lock().unwrap() = Some(child);
     *stdin_map.lock().await = Some(stdin);
 
-    // Spawn tasks to read and emit output
+    let process_map_clone = process_map.clone();
     let app_clone = app.clone();
-    let stdout_task = tokio::spawn(async move {
-        use tokio::io::{AsyncBufReadExt, BufReader};
-        let reader = BufReader::new(stdout);
-        let mut lines = reader.lines();
 
-        while let Ok(Some(line)) = lines.next_line().await {
-            let clean_line = strip_ansi_codes(&line);
-            let _ = app_clone.emit("terminal-output", serde_json::json!({
-                "line": clean_line,
-                "type": "stdout"
-            }));
+    // Spawn task to read from stdout and emit raw bytes
+    tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut reader = stdout;
+        let mut buffer = vec![0u8; 8192];
+
+        loop {
+            match reader.read(&mut buffer).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    let data = buffer[..n].to_vec();
+                    let _ = app_clone.emit("terminal-data", data);
+                }
+                Err(_) => break,
+            }
         }
     });
 
-    let app_clone = app.clone();
-    let stderr_task = tokio::spawn(async move {
-        use tokio::io::{AsyncBufReadExt, BufReader};
-        let reader = BufReader::new(stderr);
-        let mut lines = reader.lines();
+    // Spawn task to read from stderr and emit raw bytes
+    let app_clone_stderr = app.clone();
+    tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut reader = stderr;
+        let mut buffer = vec![0u8; 8192];
 
-        while let Ok(Some(line)) = lines.next_line().await {
-            let clean_line = strip_ansi_codes(&line);
-            let _ = app_clone.emit("terminal-output", serde_json::json!({
-                "line": clean_line,
-                "type": "stderr"
-            }));
+        loop {
+            match reader.read(&mut buffer).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    let data = buffer[..n].to_vec();
+                    let _ = app_clone_stderr.emit("terminal-data", data);
+                }
+                Err(_) => break,
+            }
         }
     });
 
     // Handle process completion
-    let process_map_clone = process_map.clone();
-    let stdin_map_clone = stdin_map.clone();
     tokio::spawn(async move {
-        let _ = tokio::join!(stdout_task, stderr_task);
-        *process_map_clone.lock().unwrap() = None;
-        *stdin_map_clone.lock().await = None;
+        if let Some(mut child) = process_map_clone.lock().unwrap().take() {
+            let _ = child.wait();
+        }
         let _ = app.emit("terminal-exited", ());
     });
 
@@ -282,29 +295,23 @@ async fn start_terminal(project_path: String, app: tauri::AppHandle) -> Result<(
 }
 
 #[tauri::command]
-async fn send_terminal_command(command: String) -> Result<(), String> {
+async fn send_terminal_input(data: Vec<u8>) -> Result<(), String> {
     if let Some(stdin_map) = CURRENT_STDIN.get() {
-        let stdin = {
+        let stdin_option = {
             let mut guard = stdin_map.lock().await;
             guard.take()
         };
-        if let Some(mut stdin) = stdin {
+
+        if let Some(mut stdin) = stdin_option {
             use tokio::io::AsyncWriteExt;
-            let cmd_with_newline = format!("{}\n", command);
-            stdin.write_all(cmd_with_newline.as_bytes()).await.map_err(|e| e.to_string())?;
+            stdin.write_all(&data).await.map_err(|e| e.to_string())?;
             stdin.flush().await.map_err(|e| e.to_string())?;
-            // Put stdin back
+            // Put it back
             let mut guard = stdin_map.lock().await;
             *guard = Some(stdin);
         }
     }
     Ok(())
-}
-
-fn strip_ansi_codes(input: &str) -> String {
-    // Remove ANSI escape sequences
-    let re = regex::Regex::new(r"\x1b\[[0-9;]*[mK]").unwrap();
-    re.replace_all(input, "").to_string()
 }
 
 #[tauri::command]
@@ -346,7 +353,7 @@ pub fn run() {
             load_last_project_path,
             start_terminal,
             stop_terminal,
-            send_terminal_command,
+            send_terminal_input,
         ])
         .run(tauri::generate_context!())
         .expect("error while running XIDE");

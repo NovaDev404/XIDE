@@ -11,10 +11,9 @@ function App() {
   const ide = useIDE()
   const {
     isDarkMode, setIsDarkMode, projectPath, openTabs, activeTab, menuDropdown, setMenuDropdown,
-    setShowNewProjectDialog, buildStatus, isTerminalRunning,
-    terminalOutput, terminalInput, setTerminalInput, handleGlobalContextMenu,
+    setShowNewProjectDialog, buildStatus, isTerminalRunning, handleGlobalContextMenu,
     handleOpenProject, handleNewFile, handleOpenFile, saveFile, saveFileAs, saveAll,
-    handleCloseEditor, handleBuild, handleStopTerminal, handleSendCommand,
+    handleCloseEditor, handleBuild, handleStopTerminal,
   } = ide
 
   const activeTabData = openTabs.find((t) => t.path === activeTab)
@@ -49,11 +48,7 @@ function App() {
       <Workbench ide={ide} />
 
       <TerminalPanel
-        terminalOutput={terminalOutput}
-        terminalInput={terminalInput}
-        setTerminalInput={setTerminalInput}
         isTerminalRunning={isTerminalRunning}
-        onSend={handleSendCommand}
       />
 
       <Dialogs ide={ide} />
